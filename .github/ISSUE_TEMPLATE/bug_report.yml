@@ -1,0 +1,29 @@
+name: Bug Report
+description: Report a PE/DLL parsing, API-Set resolution, ABI verification, or bundling bug
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: environment
+    attributes:
+      label: Host OS & Python version
+      description: Output of `python --version` and `pedep --version`
+      placeholder: "Windows 11, Python 3.12, pedep 0.1.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & Binary Details
+      description: Command you ran (`pedep verify ...` / `pedep bundle ...`) and target PE architecture (x86/x64/ARM64, compiler/toolchain)
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Command Output / Traceback
+      render: text
+    validations:
+      required: true

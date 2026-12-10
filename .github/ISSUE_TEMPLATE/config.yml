@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: README & CLI Reference
+    url: https://github.com/DeadFromInside-skibidi/pedep/blob/main/README.md
+    about: Supported subcommands and options

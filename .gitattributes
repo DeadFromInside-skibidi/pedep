@@ -1,0 +1,25 @@
+# Keep source & manifests with consistent LF line endings across Windows/Linux/macOS
+* text=auto eol=lf
+
+*.py   text eol=lf
+*.toml text eol=lf
+*.yml  text eol=lf
+*.yaml text eol=lf
+*.md   text eol=lf
+*.sh   text eol=lf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+
+# Binary files
+*.exe  binary
+*.dll  binary
+*.pyd  binary
+*.zip  binary
+*.bin  binary
+*.uf2  binary
+*.dfu  binary
+*.elf  binary
+*.tar  binary
+*.gz   binary
+*.dmg  binary
+*.pkg  binary
