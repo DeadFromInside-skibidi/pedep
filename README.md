@@ -57,8 +57,10 @@ flowchart LR
 | `pedep/pe.py` | Pure-Python PE32 / PE32+ parser: sections, normal & delay-load imports, exports, forwarded strings, CLR/.NET header, `RT_MANIFEST` XML |
 | `pedep/apiset.py` | `.apiset` section parser (`v2`/`v4`/`v6`) for Windows `apisetschema.dll`, cross-OS fallback table, `SYSTEM_DLLS` & `REDIST_PREFIXES` rules |
 | `pedep/resolver.py` | Breadth-first transitive DLL resolver enforcing Windows search order, machine-type matching, and symbol/ordinal export checks |
-| `pedep/bundler.py` | Copies non-OS & redistributable DLLs alongside binary, builds optional `.zip`, and re-verifies in isolated `--no-path` mode |
-| `pedep/__main__.py` | CLI entrypoint (`inspect`, `verify`, `bundle`, `graph`, `apiset`) |
+| `pedep/bundler.py` | Copies non-OS & redistributable DLLs alongside binary, builds a reproducible `.zip`, re-verifies in isolated `--no-path` mode and reads every byte back |
+| `pedep/inspector.py` | One helper for CLI/GUI/CI: `detect_kind`, `inspect_target`, `verify_target`, `render_tree` |
+| `pedep/gui.py` | Tkinter desktop app (Inspect / Verify / Bundle / API-Set) |
+| `pedep/__main__.py` | CLI entrypoint (`inspect`, `verify`, `bundle`, `graph`, `apiset`, `gui`) |
 
 ---
 
@@ -88,9 +90,12 @@ pedep verify dist\myapp.exe -L third_party\bin
 # 3. Create an isolated portable folder + .zip release
 pedep bundle dist\myapp.exe -o release\MyApp --zip release\MyApp-win64.zip
 
-# 4. Export dependency edges as JSON or inspect an API-Set contract
-pedep graph dist\myapp.exe --json
+# 4. Export dependency edges/tree as JSON or inspect an API-Set contract
+pedep graph dist\myapp.exe --tree
 pedep apiset api-ms-win-crt-runtime-l1-1-0.dll
+
+# 5. ...or use the desktop GUI
+pedep gui
 ```
 
 *(If `pedep` is not on Windows `PATH`, run `python -m pedep ...` instead.)*
@@ -107,13 +112,15 @@ API-Set schema: C:\WINDOWS\System32\apisetschema.dll
   [redist       ] VCRUNTIME140.dll                   -> C:\Python312\VCRUNTIME140.dll
   [system       ] KERNEL32.dll                       -> c:\windows\system32\KERNEL32.dll
 
-✓ All DLL dependencies, architectures, and exported symbols verified
-✓ Bundled 3 file(s) -> release\MyApp
+OK: all DLL dependencies, architectures and exported symbols verified
+
+Bundled 3 file(s) -> release\MyApp
   + python.exe
   + python312.dll
   + VCRUNTIME140.dll
-  Archive: release\MyApp-win64.zip
-✓ Isolated bundle verification passed (no host PATH needed)
+  Archive: release\MyApp-win64.zip (read back and CRC-checked)
+  Skipped 18 OS/API-Set DLL(s) (never bundle these)
+OK: isolated bundle verification passed (no host PATH needed)
 ```
 
 </details>
@@ -124,25 +131,43 @@ API-Set schema: C:\WINDOWS\System32\apisetschema.dll
 
 | Command | Options | Purpose |
 |---|---|---|
-| `pedep inspect <binary>` | — | Show PE type (`PE32`/`PE32+`), arch, subsystem, `.NET/CLR` flag, sections, imports, exports, and manifest deps |
-| `pedep verify <binary>` | `-L <dir>`, `--no-path`, `--no-system` | Check transitive DLL closure, arch compatibility, and symbol/ordinal exports (exits `1` on error) |
-| `pedep bundle <binary>` | `-o <dir>` *(req)*, `-L <dir>`, `--no-redist`, `--no-path`, `--zip <path>` | Copy binary + non-OS DLLs to `<dir>`, optionally pack `.zip`, and re-verify in isolated `--no-path` mode |
-| `pedep graph <binary>` | `-L <dir>`, `--no-path`, `--json` | Emit dependency edges (`src -> dst [kind]`) as text or JSON |
-| `pedep apiset <dll>` | — | Show active API-Set schema source and resolve a virtual contract DLL |
+| `pedep inspect <binary>` | `--json` | Show PE type (`PE32`/`PE32+`), arch, subsystem, `.NET/CLR` flag, sections, imports, exports, and manifest deps |
+| `pedep verify <binary…>` | `-L <dir>`, `--no-path`, `--no-system`, `--json` | Check one or more binaries: transitive DLL closure, arch compatibility, symbol/ordinal exports. Exits `1` if any target fails |
+| `pedep bundle <binary>` | `-o <dir>` *(req)*, `-L <dir>`, `--no-redist`, `--no-path`, `--no-system`, `--extra <path>`, `--force`, `--zip <path>`, `--json` | Copy binary + non-OS DLLs to `<dir>`, optionally pack a reproducible `.zip`, re-verify in isolated `--no-path` mode and read every byte back. Refuses to write a bundle that cannot start unless `--force` |
+| `pedep graph <binary>` | `-L <dir>`, `--no-path`, `--tree`, `--json` | Emit dependency edges (`src -> dst [kind]`) or an indented tree as text, or the whole report as JSON |
+| `pedep apiset <dll>` | `--list`, `--json` | Show the active API-Set schema source and resolve a virtual contract DLL; `--list` dumps every contract |
+| `pedep gui` | — | Open the desktop GUI (also `pedep-gui` after `pip install`) |
+
+Exit codes: `0` = healthy, `1` = a problem was found or the command failed (details on stderr as `ERROR: …`).
+
+### What a bundle guarantees
+
+`pedep bundle` writes the directory, then:
+
+1. re-verifies `dist/myapp.exe` with `use_path=False` — every non-OS DLL must already sit next to the binary;
+2. SHA-256 compares every copied file with its source;
+3. re-opens the `.zip`, runs `testzip()` (CRC) and hashes each entry against the file on disk.
+
+If any step fails you get a non-zero exit code and the reason, not a silent release artifact.
 
 ### Python API
 
 ```python
-from pedep.resolver import verify_binary
 from pedep.bundler import bundle_binary
+from pedep.inspector import inspect_target, verify_target
+from pedep.resolver import verify_binary
 
 report = verify_binary("dist/myapp.exe", search_dirs=["third_party/bin"])
-if not report.ok:
-    for issue in report.issues:
-        print(f"[{issue.severity}] {issue.code}: {issue.message}")
+for issue in report.issues:            # one entry per real problem
+    print(f"[{issue.severity}] {issue.code}: {issue.message}")
+print(report.to_dict())                # JSON-ready
 
-res = bundle_binary("dist/myapp.exe", output_dir="release/MyApp", zip_output="release/MyApp-win64.zip")
-print("Bundled:", res.copied_files, "Isolated OK:", res.ok)
+result = verify_target("dist/myapp.exe")        # {"ok": bool, "problems": [...], "report": ...}
+info = inspect_target("dist/myapp.exe")         # headers, imports, exports, manifest
+
+res = bundle_binary("dist/myapp.exe", output_dir="release/MyApp",
+                    zip_output="release/MyApp-win64.zip")
+print("Bundled:", res.copied_files, "Isolated OK:", res.ok, "Problems:", res.problems)
 ```
 
 ---
@@ -159,6 +184,25 @@ print("Bundled:", res.copied_files, "Isolated OK:", res.ok)
 
 ---
 
+## 🖥️ Desktop GUI
+
+```powershell
+pedep gui          # or: pedep-gui
+```
+
+A Windows-style Tkinter window with four tabs:
+
+| Tab | What it does |
+|---|---|
+| **Inspect** | Pick an `.exe`/`.dll`/`.pyd`/`.sys` and read sections, imports, exports and manifest dependencies |
+| **Verify** | Full dependency + ABI check with extra search folders, showing the same diagnostics as the CLI |
+| **Bundle** | Copy the app and its non-OS DLLs to a folder and/or ZIP, then show the isolated verification result |
+| **API-Set** | Resolve `api-ms-win-*` contracts against the live `apisetschema.dll`, or list them all |
+
+Long operations run on a worker thread, so the window stays responsive.
+
+---
+
 ## 🛠️ Troubleshooting & FAQ
 
 <details>
@@ -169,10 +213,20 @@ Core Windows OS DLLs match the target machine's kernel/build version. Bundling h
 </details>
 
 <details>
-<summary><strong>Limitations</strong></summary>
+<summary><strong>Why does the bundle step refuse to run?</strong></summary>
 
-- Analyzes static import tables, delay-load tables, and `RT_MANIFEST` XML only.
-- Does not create or alter Windows Authenticode signatures.
+Because verification found an error: a missing DLL, an architecture mismatch, a missing export, or a delay-load escalation. Run `pedep verify <binary> -L <dir>` first — it prints the same reasons. `--force` writes the bundle anyway and returns `ok = false`, which is useful for triage but not for a release.
+
+</details>
+
+<details>
+<summary><strong>What PEDep does not do</strong></summary>
+
+- Analyzes static import tables, delay-load tables, and `RT_MANIFEST` XML only. `LoadLibrary` calls with computed names, COM activation and registration-free WinRT activation are invisible to a static scan — pass those folders with `-L` and verify the plugin DLLs directly.
+- Does not create, validate or alter Windows Authenticode signatures.
+- Does not execute the binary, so it cannot catch load-order failures that only appear at runtime.
+- The `.apiset` v6 parser is validated against the schema shipped with Windows 10/11; other builds fall back to the family table (`api-ms-win-crt-* → ucrtbase.dll`, …) and say so in `ApiSetResolver.warnings`.
+- A `SYSTEM_DLL_APP_LOCAL` warning means an app-local copy of a Windows DLL was found. Windows may load its own copy from `KnownDLLs` instead; treat those files as dead weight.
 
 </details>
 
@@ -186,6 +240,8 @@ cd pedep
 pip install -e .
 python -m unittest discover -s tests -v
 ```
+
+The suite is offline (synthetic PE32/PE32+ images). On Windows it also inspects the running interpreter and a native extension module, which is a real check of the live `apisetschema.dll` path.
 
 ## 📄 License
 

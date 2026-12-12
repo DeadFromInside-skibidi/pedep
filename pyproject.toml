@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pedep"
-version = "0.1.0"
+version = "0.2.0"
 description = "Pure-Python Windows PE/DLL dependency analyzer, ABI/export verifier, API-set resolver, and portable app bundler"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,6 +30,7 @@ dependencies = []
 
 [project.scripts]
 pedep = "pedep.__main__:main"
+pedep-gui = "pedep.gui:launch_gui"
 
 [tool.setuptools.packages.find]
 include = ["pedep*"]

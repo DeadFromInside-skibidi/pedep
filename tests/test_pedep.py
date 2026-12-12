@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import shutil
 import struct
@@ -9,9 +12,11 @@ import sys
 import tempfile
 import unittest
 
+from pedep.__main__ import main as cli_main
 from pedep.apiset import ApiSetResolver, classify_dll, parse_apiset_section
 from pedep.bundler import bundle_binary
-from pedep.pe import parse_pe, parse_pe_bytes
+from pedep.inspector import detect_kind, inspect_target, render_tree, verify_target
+from pedep.pe import PeError, _decode_manifest, inspect_pe, parse_pe, parse_pe_bytes
 from pedep.resolver import analyze_dependencies, verify_binary
 
 
@@ -329,6 +334,329 @@ class TestPedep(unittest.TestCase):
         pyd = _zc.__file__
         rep2 = verify_binary(pyd, search_dirs=[os.path.dirname(sys.executable)])
         self.assertTrue(rep2.ok, [i.message for i in rep2.issues])
+
+
+def _make_apiset_v6_alias(contract: str, alias: str, hosts: dict[str, list[str]]) -> bytes:
+    """Build a v6 section where *contract* is a namespace alias of *alias*."""
+    entries = list(hosts.items()) + [(contract, [])]
+    count = len(entries)
+    entry_off = 28
+    val_base = entry_off + count * 24
+    total_vals = sum(len(v) for v in hosts.values()) + 1
+    str_off = val_base + total_vals * 20
+    buf = bytearray(str_off)
+    struct.pack_into("<IIIIIII", buf, 0, 6, 0, 0, count, entry_off, 0, 0)
+    vi = 0
+    for i, (cname, hlist) in enumerate(entries):
+        c_bytes = cname.encode("utf-16le")
+        c_off = len(buf)
+        buf.extend(c_bytes)
+        is_alias = cname == contract
+        struct.pack_into(
+            "<IIIIII", buf, entry_off + i * 24, 0, c_off, len(c_bytes), len(c_bytes),
+            val_base + vi * 20, 1 if is_alias else len(hlist),
+        )
+        if is_alias:
+            a_bytes = alias.encode("utf-16le")
+            a_off = len(buf)
+            buf.extend(a_bytes)
+            struct.pack_into("<IIIII", buf, val_base + vi * 20, 1, a_off, len(a_bytes), 0, 0)
+            vi += 1
+        else:
+            for h in hlist:
+                h_bytes = h.encode("utf-16le")
+                h_off = len(buf)
+                buf.extend(h_bytes)
+                struct.pack_into("<IIIII", buf, val_base + vi * 20, 0, 0, 0, h_off, len(h_bytes))
+                vi += 1
+    struct.pack_into("<I", buf, 4, len(buf))
+    return bytes(buf)
+
+
+class TestPedepHardening(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pedep_hard_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # ---- bounds & mapping ---------------------------------------------
+    def test_truncated_images_raise_pe_error(self):
+        raw = _make_pe64(imports={"foo.dll": ["FooInit"]})
+        with self.assertRaises(PeError):
+            parse_pe_bytes(raw[:0x100])
+        with self.assertRaises(PeError):
+            parse_pe_bytes(raw[:200])
+        # Section header claims more raw data than the file holds.
+        chopped = raw[: len(raw) // 2]
+        with self.assertRaises(PeError) as ctx:
+            parse_pe_bytes(chopped)
+        self.assertIn("truncated", str(ctx.exception))
+
+    def test_rva_mapping_headers_sections_and_zero_fill(self):
+        pe = parse_pe_bytes(_make_pe64(imports={"foo.dll": ["FooInit"]}))
+        self.assertEqual(pe.rva_to_offset(0x80), 0x80)          # inside headers
+        self.assertIsNotNone(pe.rva_to_offset(0x1000))          # first byte of .rdata
+        self.assertIsNone(pe.rva_to_offset(0x7FFF_FFFF))        # unmapped RVA
+        sec = pe.sections[0]
+        # Inside VirtualSize but past SizeOfRawData is zero-fill, not file data.
+        sec.virtual_size = sec.raw_size + 0x1000
+        self.assertIsNone(pe.rva_to_offset(sec.virtual_address + sec.raw_size + 8))
+
+    def test_import_directory_does_not_run_past_its_size(self):
+        # Two descriptors, but the data directory claims room for one: the parser
+        # must stop at the declared size instead of reading trailing bytes.
+        raw = _make_pe64(imports={"one.dll": ["A"], "two.dll": ["B"]})
+        pe = parse_pe_bytes(raw)
+        self.assertEqual([i.dll_name for i in pe.imports], ["one.dll", "two.dll"])
+        # Shrink the import directory size to a single descriptor entry.
+        e_lfanew = struct.unpack_from("<I", raw, 0x3C)[0]
+        opt_off = e_lfanew + 24
+        dirs_off = opt_off + (112 if struct.unpack_from("<H", raw, opt_off)[0] == 0x20B else 96)
+        imp_rva, _sz = struct.unpack_from("<II", raw, dirs_off + 8)
+        patched = bytearray(raw)
+        struct.pack_into("<II", patched, dirs_off + 8, imp_rva, 20)
+        pe2 = parse_pe_bytes(bytes(patched))
+        self.assertEqual([i.dll_name for i in pe2.imports], ["one.dll"])
+
+    def test_manifest_utf16_and_decode_helper(self):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1">'
+            '<dependency><dependentAssembly>'
+            '<assemblyIdentity name="Microsoft.VC143.CRT" version="14.0.0.0" processorArchitecture="amd64"/>'
+            '</dependentAssembly></dependency></assembly>'
+        )
+        pe = parse_pe_bytes(_make_pe64(manifest_xml=xml))
+        self.assertEqual(pe.manifest_id, 1)
+        self.assertEqual(pe.manifest_deps[0].name, "Microsoft.VC143.CRT")
+        utf16 = b"\xff\xfe" + xml.encode("utf-16le")
+        self.assertTrue(_decode_manifest(utf16).startswith("<?xml"))
+        self.assertEqual(_decode_manifest(b"\xef\xbb\xbf" + xml.encode("utf-8")), xml)
+
+    # ---- api-sets ------------------------------------------------------
+    def test_apiset_alias_following_and_garbage_section(self):
+        alias = "api-ms-win-core-file-l1-1-0"
+        sec = _make_apiset_v6_alias("api-ms-win-core-file-l1-2-0", alias, {alias: ["kernelbase.dll"]})
+        mapping, aliases = __import__("pedep.apiset", fromlist=["x"]).parse_apiset_section_ex(sec)
+        self.assertEqual(mapping[alias + ".dll"], ["kernelbase.dll"])
+        self.assertEqual(aliases["api-ms-win-core-file-l1-2-0.dll"], [alias + ".dll"])
+        spath = os.path.join(self.tmp, "apisetschema.dll")
+        with open(spath, "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, apiset_sec=sec))
+        resolver = ApiSetResolver(spath)
+        self.assertEqual(resolver.resolve("api-ms-win-core-file-l1-2-0.dll"), ["kernelbase.dll"])
+        # Bad schema bytes must not produce garbage contracts.
+        self.assertEqual(parse_apiset_section(b"\x07\x00\x00\x00garbage-never-decodes"), {})
+        self.assertEqual(parse_apiset_section(b""), {})
+
+    def test_classifier_system_wins_over_redist(self):
+        self.assertEqual(classify_dll("msvcp_win.dll"), "system")
+        self.assertEqual(classify_dll("VCRUNTIME140.dll"), "redist")
+        self.assertEqual(classify_dll("api-ms-win-crt-runtime-l1-1-0.dll"), "api_set")
+        self.assertEqual(classify_dll("myapp.dll"), "app")
+        # The family fallback table resolves contracts even without a live schema.
+        self.assertIn("ucrtbase.dll", ApiSetResolver().resolve("api-ms-win-crt-heap-l1-1-0.dll"))
+
+    # ---- resolver ------------------------------------------------------
+    def test_issues_are_deduplicated_and_delay_becomes_hard(self):
+        app_dir = os.path.join(self.tmp, "build")
+        deps = os.path.join(self.tmp, "deps")
+        os.makedirs(app_dir)
+        os.makedirs(deps)
+        exe = os.path.join(app_dir, "app.exe")
+        with open(exe, "wb") as fh:
+            fh.write(_make_pe64(imports={"a.dll": ["A"], "b.dll": ["B"]}))
+        for name in ("a.dll", "b.dll"):
+            with open(os.path.join(deps, name), "wb") as fh:
+                fh.write(_make_pe64(is_dll=True, delay_imports={"ghost.dll": ["G"]}))
+        rep = verify_binary(exe, search_dirs=[deps], use_path=False, use_system=False)
+        ghost = [i for i in rep.issues if i.target.lower() == "ghost.dll"]
+        self.assertEqual(len(ghost), 1, [i.message for i in rep.issues])
+        self.assertEqual(ghost[0].severity, "warning")
+        # A hard import of the same missing DLL must escalate to an error.
+        with open(os.path.join(deps, "a.dll"), "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, imports={"ghost.dll": ["G"]}))
+        rep2 = verify_binary(exe, search_dirs=[deps], use_path=False, use_system=False)
+        ghost2 = [i for i in rep2.issues if i.target.lower() == "ghost.dll"]
+        self.assertEqual(len(ghost2), 1)
+        self.assertEqual(ghost2[0].severity, "error")
+        self.assertEqual(ghost2[0].code, "MISSING_DLL")
+        self.assertFalse(rep2.ok)
+
+    def test_app_local_redist_ok_but_app_local_kernel32_warns(self):
+        app_dir = os.path.join(self.tmp, "build")
+        os.makedirs(app_dir)
+        exe = os.path.join(app_dir, "app.exe")
+        with open(exe, "wb") as fh:
+            fh.write(_make_pe64(imports={"VCRUNTIME140.dll": ["memcpy"], "KERNEL32.dll": ["ExitProcess"]}))
+        with open(os.path.join(app_dir, "VCRUNTIME140.dll"), "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, exports=[("memcpy", 1, None)]))
+        with open(os.path.join(app_dir, "KERNEL32.dll"), "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, exports=[("ExitProcess", 1, None)]))
+        rep = verify_binary(exe, use_path=False, use_system=False)
+        self.assertTrue(rep.ok, [i.message for i in rep.issues])
+        self.assertEqual(rep.modules["vcruntime140.dll"].kind, "redist")
+        self.assertEqual(rep.modules["kernel32.dll"].kind, "system")
+        codes = [i.code for i in rep.issues]
+        self.assertNotIn("SYSTEM_DLL_APP_LOCAL", [c for c, m in zip(codes, rep.issues) if "VCRUNTIME" in m.message])
+        self.assertTrue(any(i.code == "SYSTEM_DLL_APP_LOCAL" and i.target.lower() == "kernel32.dll" for i in rep.issues))
+        # The critical system DLL must never be bundled.
+        names = [m.name.lower() for m in rep.bundle_candidates(include_redist=True)]
+        self.assertNotIn("kernel32.dll", names)
+        self.assertIn("vcruntime140.dll", names)
+
+    def test_report_json_and_tree(self):
+        app_dir = os.path.join(self.tmp, "build")
+        os.makedirs(app_dir)
+        exe = os.path.join(app_dir, "app.exe")
+        with open(exe, "wb") as fh:
+            fh.write(_make_pe64(imports={"mylib.dll": ["Hello"]}))
+        with open(os.path.join(app_dir, "mylib.dll"), "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, exports=[("Hello", 1, None)]))
+        rep = verify_binary(exe, use_path=False, use_system=False)
+        payload = rep.to_dict()
+        json.dumps(payload)  # must be serialisable
+        self.assertTrue(payload["ok"])
+        tree = render_tree(rep)
+        self.assertEqual(tree[0], "app.exe")
+        self.assertIn("mylib.dll [app]", tree[1])
+
+    # ---- bundler -------------------------------------------------------
+    def test_bundle_is_deterministic_and_read_back(self):
+        app_dir = os.path.join(self.tmp, "build")
+        os.makedirs(app_dir)
+        exe = os.path.join(app_dir, "app.exe")
+        with open(exe, "wb") as fh:
+            fh.write(_make_pe64(imports={"mylib.dll": ["Hello"]}))
+        with open(os.path.join(app_dir, "mylib.dll"), "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, exports=[("Hello", 1, None)]))
+        zips = []
+        for i in (1, 2):
+            res = bundle_binary(
+                exe,
+                os.path.join(self.tmp, f"dist{i}"),
+                use_path=False,
+                use_system=False,
+                zip_output=os.path.join(self.tmp, f"dist{i}.zip"),
+            )
+            self.assertTrue(res.ok, res.problems)
+            self.assertEqual(res.problems, [])
+            with open(res.zip_path, "rb") as fh:
+                zips.append(fh.read())
+        self.assertEqual(zips[0], zips[1], "two bundles of the same input must be byte-identical")
+
+    def test_bundle_refuses_broken_input_unless_forced(self):
+        app_dir = os.path.join(self.tmp, "build")
+        os.makedirs(app_dir)
+        exe = os.path.join(app_dir, "app.exe")
+        with open(exe, "wb") as fh:
+            fh.write(_make_pe64(imports={"ghost.dll": ["G"]}))
+        with self.assertRaises(RuntimeError):
+            bundle_binary(exe, os.path.join(self.tmp, "out"), use_path=False, use_system=False)
+        res = bundle_binary(
+            exe, os.path.join(self.tmp, "out"), use_path=False, use_system=False, allow_issues=True
+        )
+        self.assertFalse(res.ok)
+        self.assertTrue(os.path.isfile(res.entry_binary))
+
+    # ---- inspector & CLI ----------------------------------------------
+    def test_inspector_kinds_and_verify_target(self):
+        exe = os.path.join(self.tmp, "app.exe")
+        dll = os.path.join(self.tmp, "lib.dll")
+        drv = os.path.join(self.tmp, "drv.sys")
+        with open(exe, "wb") as fh:
+            fh.write(_make_pe64(imports={"lib.dll": ["Hi"]}))
+        with open(dll, "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, exports=[("Hi", 1, None)]))
+        driver = bytearray(_make_pe64(is_dll=True))
+        e_lfanew = struct.unpack_from("<I", driver, 0x3C)[0]
+        opt_off = e_lfanew + 24
+        struct.pack_into("<H", driver, opt_off + 68, 1)  # IMAGE_SUBSYSTEM_NATIVE
+        with open(drv, "wb") as fh:
+            fh.write(bytes(driver))
+        self.assertEqual(detect_kind(exe), "exe")
+        self.assertEqual(detect_kind(dll), "dll")
+        self.assertEqual(detect_kind(drv), "driver")
+        self.assertEqual(detect_kind(os.path.join(self.tmp, "nope.exe")), "unknown")
+        info = inspect_target(exe)
+        self.assertEqual(info["kind"], "exe")
+        self.assertEqual(info["imports"][0]["dll"], "lib.dll")
+        res = verify_target(exe, use_path=False, use_system=False)
+        self.assertTrue(res["ok"], res["problems"])
+        self.assertEqual(res["kind"], "exe")
+        self.assertIn("report", res)
+        # inspect_pe() summary is JSON-ready too.
+        json.dumps(inspect_pe(parse_pe(exe)))
+
+    def _cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        rc = 0
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                rc = cli_main(list(argv))
+            except SystemExit as exc:  # argparse usage errors
+                rc = int(exc.code or 0)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cli_inspect_verify_graph_bundle(self):
+        app_dir = os.path.join(self.tmp, "build")
+        os.makedirs(app_dir)
+        exe = os.path.join(app_dir, "app.exe")
+        with open(exe, "wb") as fh:
+            fh.write(_make_pe64(imports={"mylib.dll": ["Hello"]}))
+        with open(os.path.join(app_dir, "mylib.dll"), "wb") as fh:
+            fh.write(_make_pe64(is_dll=True, exports=[("Hello", 1, None)]))
+
+        rc, out, _ = self._cli("inspect", exe, "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["kind"], "exe")
+
+        rc, out, _ = self._cli("verify", exe, "--json", "--no-path", "--no-system")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(json.loads(out)["ok"])
+
+        rc, out, _ = self._cli("graph", exe, "--tree", "--no-path")
+        self.assertEqual(rc, 0)
+        self.assertIn("mylib.dll", out)
+
+        rc, out, err = self._cli(
+            "bundle", exe, "-o", os.path.join(self.tmp, "dist"),
+            "--zip", os.path.join(self.tmp, "dist.zip"), "--no-path", "--no-system", "--json",
+        )
+        self.assertEqual(rc, 0, err + out)
+        self.assertTrue(json.loads(out)["ok"])
+
+        broken = os.path.join(self.tmp, "broken")
+        os.makedirs(broken)
+        with open(os.path.join(broken, "app.exe"), "wb") as fh:
+            fh.write(_make_pe64(imports={"ghost.dll": ["G"]}))
+        rc, out, _ = self._cli("verify", os.path.join(broken, "app.exe"), "--json", "--no-path", "--no-system")
+        self.assertEqual(rc, 1)
+        self.assertFalse(json.loads(out)["ok"])
+
+        rc, _, err = self._cli("inspect", os.path.join(self.tmp, "missing.exe"))
+        self.assertEqual(rc, 1)
+        self.assertIn("ERROR:", err)
+
+    def test_cli_apiset_commands(self):
+        rc, out, _ = self._cli("apiset", "api-ms-win-crt-runtime-l1-1-0.dll", "--json")
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("ucrt" in h for h in json.loads(out)["hosts"]))
+        rc, out, _ = self._cli("apiset", "--list")
+        self.assertEqual(rc, 0)
+        self.assertIn("Schema source:", out)
+        rc, _, _ = self._cli("apiset", "ext-ms-win-unknown-l1-1-0.dll", "--no-such-flag")
+        self.assertIn(rc, (1, 2))
+
+    def test_gui_module_imports(self):
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            self.skipTest("tkinter not available")
+        import pedep.gui as gui
+
+        self.assertTrue(callable(gui.launch_gui))
 
 
 if __name__ == "__main__":
