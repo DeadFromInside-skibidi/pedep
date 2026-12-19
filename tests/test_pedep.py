@@ -326,13 +326,13 @@ class TestPedep(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows host binaries check")
     def test_real_windows_binaries(self):
-        # Verify real Python executable and zstandard extension module on Windows
+        # Verify real Python executable and a stdlib extension module (.pyd) on Windows
         rep = verify_binary(sys.executable)
         self.assertTrue(rep.ok, [i.message for i in rep.issues])
         self.assertTrue(os.path.isfile(rep.apiset_source))
-        import zstandard._cffi as _zc  # noqa: F401
-        pyd = _zc.__file__
-        rep2 = verify_binary(pyd, search_dirs=[os.path.dirname(sys.executable)])
+        import _ctypes  # noqa: F401
+        pyd = _ctypes.__file__
+        rep2 = verify_binary(pyd, search_dirs=[os.path.dirname(sys.executable), os.path.dirname(pyd)])
         self.assertTrue(rep2.ok, [i.message for i in rep2.issues])
 
 

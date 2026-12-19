@@ -49,7 +49,17 @@ class PedepApp(ttk.Frame):
 
         ttk.Separator(self).pack(fill="x", pady=(6, 2))
         ttk.Label(self, textvariable=self.status_var, anchor="w").pack(fill="x")
-        self.after(80, self._drain)
+        self._after_id: Optional[str] = self.after(80, self._drain)
+        master.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_close(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except tk.TclError:
+                pass
+            self._after_id = None
+        self.master.destroy()
 
     # ---- helpers -------------------------------------------------------
     def _text_box(self, parent: tk.Widget, height: int = 14) -> tk.Text:
@@ -75,6 +85,7 @@ class PedepApp(ttk.Frame):
 
     def _browse_file(self) -> None:
         path = filedialog.askopenfilename(
+            parent=self.master,
             title="Select a PE binary",
             filetypes=[("PE binaries", "*.exe *.dll *.pyd *.sys *.drv"), ("All files", "*.*")],
         )
@@ -82,11 +93,17 @@ class PedepApp(ttk.Frame):
             self.binary_var.set(path)
 
     def _browse_dir(self, var: tk.StringVar, title: str) -> None:
-        path = filedialog.askdirectory(title=title)
+        path = filedialog.askdirectory(parent=self.master, title=title)
         if path:
             var.set(path)
 
-    def _run(self, label: str, work: Callable[[], str], on_error: Optional[Callable[[str], None]] = None) -> None:
+    def _run(
+        self,
+        label: str,
+        target_box: tk.Text,
+        work: Callable[[], str],
+        on_error: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self.status_var.set(f"{label}…")
         self.update_idletasks()
 
@@ -95,18 +112,16 @@ class PedepApp(ttk.Frame):
                 result = work()
             except Exception as exc:  # noqa: BLE001 - shown to the user
                 message = f"ERROR: {exc}"
-                self._queue.put(lambda: (self.status_var.set(message), on_error and on_error(message)))
+                self._queue.put(
+                    lambda msg=message: (self.status_var.set(msg), on_error and on_error(msg))
+                )
                 return
-            self._queue.put(lambda: self.status_var.set("Ready"))
-            if result:
-                self._queue.put(lambda: self._show_result(result))
+            self._queue.put(lambda res=result, box=target_box: (
+                self.status_var.set("Ready"),
+                self._write(box, res) if res else None,
+            ))
 
         threading.Thread(target=runner, daemon=True).start()
-
-    def _show_result(self, text: str) -> None:
-        box = getattr(self, "_current_box", None)
-        if box is not None:
-            self._write(box, text)
 
     def _drain(self) -> None:
         try:
@@ -114,7 +129,7 @@ class PedepApp(ttk.Frame):
                 self._queue.get_nowait()()
         except queue.Empty:
             pass
-        self.after(80, self._drain)
+        self._after_id = self.after(80, self._drain)
 
     def _search_dirs(self) -> List[str]:
         return [p.strip() for p in self.search_var.get().split(os.pathsep) if p.strip()]
@@ -133,51 +148,51 @@ class PedepApp(ttk.Frame):
         box = self._text_box(tab)
         self.inspect_box = box
 
-        def run() -> str:
-            from .inspector import inspect_target
-
-            path = self.binary_var.get().strip()
-            if not path:
-                raise ValueError("choose a binary first")
-            info = inspect_target(path)
-            lines = [
-                f"{info['path']}",
-                f"Type: {info['kind'].upper()} ({info['arch']}, {info['format']}, {info['subsystem']})",
-                f"Image base 0x{info['image_base']:X}  entry 0x{info['entry_point_rva']:X}  .NET: {info['is_dotnet']}",
-                f"File size {info['file_size']} bytes  image size {info['size_of_image']} bytes",
-                "",
-                "Sections:",
-            ]
-            for s in info["sections"]:
-                lines.append(
-                    f"  {s['name']:<9} VA 0x{s['virtual_address']:08X} vsize {s['virtual_size']:<8} "
-                    f"raw 0x{s['raw_offset']:08X} ({s['raw_size']})"
-                )
-            lines.append("")
-            lines.append(f"Imports ({len(info['imports'])}):")
-            for imp in info["imports"]:
-                tag = "  [delay-load]" if imp["delay_load"] else ""
-                names = ", ".join(imp["symbols"][:8]) + ("…" if len(imp["symbols"]) > 8 else "")
-                ords = ", ".join(f"#{o}" for o in imp["ordinals"])
-                detail = "; ".join(x for x in (names, ords) if x)
-                lines.append(f"  {imp['dll']:<34} {detail}{tag}")
-            lines.append("")
-            lines.append(f"Exports ({info['export_count']}, {info['forwarder_count']} forwarded):")
-            for e in info["exports"][:200]:
-                name = e["name"] or f"#{e['ordinal']}"
-                fwd = f" -> {e['forwarder']}" if e["forwarder"] else ""
-                lines.append(f"  {name}{fwd}")
-            deps = info["manifest"]["dependencies"]
-            if deps:
-                lines.append("")
-                lines.append(f"Manifest dependencies (resource id {info['manifest']['id']}):")
-                for d in deps:
-                    lines.append(f"  {d['name']} {d['version']} {d['architecture']}".rstrip())
-            return "\n".join(lines)
-
         def show() -> None:
-            self._current_box = box
-            self._run("Inspecting", run)
+            path = self.binary_var.get().strip()
+
+            def run() -> str:
+                from .inspector import inspect_target
+
+                if not path:
+                    raise ValueError("choose a binary first")
+                info = inspect_target(path)
+                lines = [
+                    f"{info['path']}",
+                    f"Type: {info['kind'].upper()} ({info['arch']}, {info['format']}, {info['subsystem']})",
+                    f"Image base 0x{info['image_base']:X}  entry 0x{info['entry_point_rva']:X}  .NET: {info['is_dotnet']}",
+                    f"File size {info['file_size']} bytes  image size {info['size_of_image']} bytes",
+                    "",
+                    "Sections:",
+                ]
+                for s in info["sections"]:
+                    lines.append(
+                        f"  {s['name']:<9} VA 0x{s['virtual_address']:08X} vsize {s['virtual_size']:<8} "
+                        f"raw 0x{s['raw_offset']:08X} ({s['raw_size']})"
+                    )
+                lines.append("")
+                lines.append(f"Imports ({len(info['imports'])}):")
+                for imp in info["imports"]:
+                    tag = "  [delay-load]" if imp["delay_load"] else ""
+                    names = ", ".join(imp["symbols"][:8]) + ("…" if len(imp["symbols"]) > 8 else "")
+                    ords = ", ".join(f"#{o}" for o in imp["ordinals"])
+                    detail = "; ".join(x for x in (names, ords) if x)
+                    lines.append(f"  {imp['dll']:<34} {detail}{tag}")
+                lines.append("")
+                lines.append(f"Exports ({info['export_count']}, {info['forwarder_count']} forwarded):")
+                for e in info["exports"][:200]:
+                    name = e["name"] or f"#{e['ordinal']}"
+                    fwd = f" -> {e['forwarder']}" if e["forwarder"] else ""
+                    lines.append(f"  {name}{fwd}")
+                deps = info["manifest"]["dependencies"]
+                if deps:
+                    lines.append("")
+                    lines.append(f"Manifest dependencies (resource id {info['manifest']['id']}):")
+                    for d in deps:
+                        lines.append(f"  {d['name']} {d['version']} {d['architecture']}".rstrip())
+                return "\n".join(lines)
+
+            self._run("Inspecting", box, run)
 
         ttk.Button(tab, text="Inspect", command=show).pack(anchor="e", pady=(6, 0))
         return tab
@@ -195,33 +210,35 @@ class PedepApp(ttk.Frame):
         box = self._text_box(tab)
         self.verify_box = box
 
-        def run() -> str:
-            from .inspector import verify_target
-
-            path = self.binary_var.get().strip()
-            if not path:
-                raise ValueError("choose a binary first")
-            res = verify_target(path, search_dirs=self._search_dirs(), use_path=not self.no_path_var.get())
-            report = res["report"]
-            lines = [f"Target: {report.root.path} ({report.root.arch})", f"API-Set schema: {report.apiset_source}", ""]
-            for mod in sorted(report.modules.values(), key=lambda m: (m.kind, m.name.lower())):
-                if mod.kind == "root":
-                    continue
-                loc = mod.path or (", ".join(mod.api_hosts) if mod.api_hosts else "not found")
-                lines.append(f"[{mod.kind:<13}] {mod.name:<34} -> {loc}")
-            lines.append("")
-            if report.issues:
-                lines.append("Diagnostics:")
-                for iss in report.issues:
-                    mark = "x" if iss.severity == "error" else "!"
-                    lines.append(f"  {mark} [{iss.code}] {iss.message}")
-            else:
-                lines.append("OK: all DLL dependencies, architectures and exported symbols verified")
-            return "\n".join(lines)
-
         def show() -> None:
-            self._current_box = box
-            self._run("Verifying", run, lambda msg: messagebox.showerror("Verify failed", msg))
+            path = self.binary_var.get().strip()
+            search_dirs = self._search_dirs()
+            use_path = not self.no_path_var.get()
+
+            def run() -> str:
+                from .inspector import verify_target
+
+                if not path:
+                    raise ValueError("choose a binary first")
+                res = verify_target(path, search_dirs=search_dirs, use_path=use_path)
+                report = res["report"]
+                lines = [f"Target: {report.root.path} ({report.root.arch})", f"API-Set schema: {report.apiset_source}", ""]
+                for mod in sorted(report.modules.values(), key=lambda m: (m.kind, m.name.lower())):
+                    if mod.kind == "root":
+                        continue
+                    loc = mod.path or (", ".join(mod.api_hosts) if mod.api_hosts else "not found")
+                    lines.append(f"[{mod.kind:<13}] {mod.name:<34} -> {loc}")
+                lines.append("")
+                if report.issues:
+                    lines.append("Diagnostics:")
+                    for iss in report.issues:
+                        mark = "x" if iss.severity == "error" else "!"
+                        lines.append(f"  {mark} [{iss.code}] {iss.message}")
+                else:
+                    lines.append("OK: all DLL dependencies, architectures and exported symbols verified")
+                return "\n".join(lines)
+
+            self._run("Verifying", box, run, lambda msg: messagebox.showerror("Verify failed", msg, parent=self.master))
 
         ttk.Button(tab, text="Verify", command=show).pack(anchor="e", pady=(6, 0))
         return tab
@@ -256,52 +273,57 @@ class PedepApp(ttk.Frame):
         box = self._text_box(tab)
         self.bundle_box = box
 
-        def run() -> str:
-            from .bundler import bundle_binary
-
+        def show() -> None:
             path = self.binary_var.get().strip()
             out = self.outdir_var.get().strip()
-            if not path:
-                raise ValueError("choose a binary first")
-            if not out:
-                raise ValueError("choose an output directory")
-            res = bundle_binary(
-                path,
-                output_dir=out,
-                search_dirs=self._search_dirs(),
-                include_redist=not self.no_redist_var.get(),
-                use_path=not self.no_path_var.get(),
-                zip_output=self.zip_var.get().strip() or None,
-                allow_issues=self.force_var.get(),
-            )
-            lines = [f"Bundled {len(res.copied_files)} file(s) -> {res.output_dir}"]
-            for p in res.copied_files:
-                lines.append(f"  + {os.path.relpath(p, res.output_dir)}")
-            if res.zip_path:
-                lines.append(f"  Archive: {res.zip_path} (read back and CRC-checked)")
-            if res.skipped_files:
-                lines.append(f"  Skipped {len(res.skipped_files)} OS/API-Set DLL(s)")
-            lines.append("")
-            if res.verify_report and res.verify_report.ok:
-                lines.append("OK: isolated bundle verification passed (no host PATH needed)")
-            elif res.verify_report:
-                lines.append("Isolated verification problems:")
-                for iss in res.verify_report.issues:
-                    mark = "x" if iss.severity == "error" else "!"
-                    lines.append(f"  {mark} [{iss.code}] {iss.message}")
-            for problem in res.problems:
-                lines.append(f"  x {problem}")
-            return "\n".join(lines)
+            search_dirs = self._search_dirs()
+            include_redist = not self.no_redist_var.get()
+            use_path = not self.no_path_var.get()
+            zip_output = self.zip_var.get().strip() or None
+            allow_issues = self.force_var.get()
 
-        def show() -> None:
-            self._current_box = box
-            self._run("Bundling", run, lambda msg: messagebox.showerror("Bundle failed", msg))
+            def run() -> str:
+                from .bundler import bundle_binary
+
+                if not path:
+                    raise ValueError("choose a binary first")
+                if not out:
+                    raise ValueError("choose an output directory")
+                res = bundle_binary(
+                    path,
+                    output_dir=out,
+                    search_dirs=search_dirs,
+                    include_redist=include_redist,
+                    use_path=use_path,
+                    zip_output=zip_output,
+                    allow_issues=allow_issues,
+                )
+                lines = [f"Bundled {len(res.copied_files)} file(s) -> {res.output_dir}"]
+                for p in res.copied_files:
+                    lines.append(f"  + {os.path.relpath(p, res.output_dir)}")
+                if res.zip_path:
+                    lines.append(f"  Archive: {res.zip_path} (read back and CRC-checked)")
+                if res.skipped_files:
+                    lines.append(f"  Skipped {len(res.skipped_files)} OS/API-Set DLL(s)")
+                lines.append("")
+                if res.verify_report and res.verify_report.ok:
+                    lines.append("OK: isolated bundle verification passed (no host PATH needed)")
+                elif res.verify_report:
+                    lines.append("Isolated verification problems:")
+                    for iss in res.verify_report.issues:
+                        mark = "x" if iss.severity == "error" else "!"
+                        lines.append(f"  {mark} [{iss.code}] {iss.message}")
+                for problem in res.problems:
+                    lines.append(f"  x {problem}")
+                return "\n".join(lines)
+
+            self._run("Bundling", box, run, lambda msg: messagebox.showerror("Bundle failed", msg, parent=self.master))
 
         ttk.Button(tab, text="Bundle", command=show).pack(anchor="e", pady=(6, 0))
         return tab
 
     def _pick_zip(self) -> None:
-        path = filedialog.asksaveasfilename(title="Save ZIP", defaultextension=".zip",
+        path = filedialog.asksaveasfilename(parent=self.master, title="Save ZIP", defaultextension=".zip",
                                             filetypes=[("ZIP archive", "*.zip")])
         if path:
             self.zip_var.set(path)
@@ -314,28 +336,28 @@ class PedepApp(ttk.Frame):
         ttk.Entry(row, textvariable=self.contract_var).pack(side="left", fill="x", expand=True, padx=6)
         box = self._text_box(tab, height=16)
 
-        def run() -> str:
-            from .apiset import ApiSetResolver
-
-            resolver = ApiSetResolver()
-            lines = [f"Schema source: {resolver.source} (version {resolver.schema_version})"]
-            lines.extend(f"  ! {w}" for w in resolver.warnings)
-            name = self.contract_var.get().strip()
-            if name:
-                hosts = resolver.resolve(name)
-                lines.append("")
-                lines.append(f"{name} -> {', '.join(hosts) if hosts else 'no mapping found'}")
-            else:
-                lines.append("")
-                contracts = resolver.contracts()
-                lines.append(f"{len(contracts)} contract(s):")
-                for c in contracts:
-                    lines.append(f"  {c:<52} -> {', '.join(resolver.mapping[c])}")
-            return "\n".join(lines)
-
         def show() -> None:
-            self._current_box = box
-            self._run("Resolving API-Set", run)
+            name = self.contract_var.get().strip()
+
+            def run() -> str:
+                from .apiset import ApiSetResolver
+
+                resolver = ApiSetResolver()
+                lines = [f"Schema source: {resolver.source} (version {resolver.schema_version})"]
+                lines.extend(f"  ! {w}" for w in resolver.warnings)
+                if name:
+                    hosts = resolver.resolve(name)
+                    lines.append("")
+                    lines.append(f"{name} -> {', '.join(hosts) if hosts else 'no mapping found'}")
+                else:
+                    lines.append("")
+                    contracts = resolver.contracts()
+                    lines.append(f"{len(contracts)} contract(s):")
+                    for c in contracts:
+                        lines.append(f"  {c:<52} -> {', '.join(resolver.mapping[c])}")
+                return "\n".join(lines)
+
+            self._run("Resolving API-Set", box, run)
 
         ttk.Button(tab, text="Resolve", command=show).pack(anchor="e", pady=(6, 0))
         return tab
